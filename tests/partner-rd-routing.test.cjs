@@ -34,7 +34,7 @@ function database(updates) {
   };
 }
 
-test("novos parceiros usam conversão própria e entram em Parceiros - Captação e Formalização / Novo lead", async () => {
+test("novos parceiros usam conversão própria e entram em Parceiros - Captação e Formalização / Novo parceiro", async () => {
   const requests = [];
   const updates = [];
   let dealFields;
@@ -54,7 +54,10 @@ test("novos parceiros usam conversão própria e entram em Parceiros - Captaçã
         ] });
       }
       if (String(url).includes("/deal_stages")) {
-        return response({ deal_stages: [{ id: "stage-novo", name: "Novo Lead" }] });
+        return response({ deal_stages: [
+          { id: "stage-anterior", name: "Novo lead" },
+          { id: "stage-novo", name: "Novo Parceiro" },
+        ] });
       }
       if (String(url).includes("/custom_fields") && !options.method) {
         return response([]);
@@ -175,7 +178,7 @@ test("não marca sucesso quando o RD omite Área de atuação após criar a nego
         return response({ deal_pipelines: [{ id: "pipeline-parceiros", name: partnerPipelineName }] });
       }
       if (String(url).includes("/deal_stages")) {
-        return response({ deal_stages: [{ id: "stage-novo", name: "Novo lead" }] });
+        return response({ deal_stages: [{ id: "stage-novo", name: "Novo parceiro" }] });
       }
       if (String(url).includes("for=contact")) {
         return response([{ id: "field-contact", label: "Área de atuação", visible: true }]);
