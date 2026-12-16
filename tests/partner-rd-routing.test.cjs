@@ -10,6 +10,8 @@ const server = fs.readFileSync(
 );
 const rdCode = server.replace("export async function onRequest", "async function onRequest");
 
+const partnerPipelineName = "Parceiros - Captação e Formalização";
+
 function response(body, status = 200) {
   return {
     ok: status >= 200 && status < 300,
@@ -32,7 +34,7 @@ function database(updates) {
   };
 }
 
-test("novos parceiros usam conversão própria e entram em Parceiros / Novo lead", async () => {
+test("novos parceiros usam conversão própria e entram em Parceiros - Captação e Formalização / Novo lead", async () => {
   const requests = [];
   const updates = [];
   let dealFields;
@@ -46,7 +48,10 @@ test("novos parceiros usam conversão própria e entram em Parceiros / Novo lead
       requests.push(request);
       if (String(url).includes("/api/1.3/conversions")) return response({ ok: true });
       if (String(url).includes("/deal_pipelines")) {
-        return response({ deal_pipelines: [{ id: "pipeline-parceiros", name: "Parceiros" }] });
+        return response({ deal_pipelines: [
+          { id: "pipeline-anterior", name: "Parceiros" },
+          { id: "pipeline-parceiros", name: partnerPipelineName },
+        ] });
       }
       if (String(url).includes("/deal_stages")) {
         return response({ deal_stages: [{ id: "stage-novo", name: "Novo Lead" }] });
@@ -167,7 +172,7 @@ test("não marca sucesso quando o RD omite Área de atuação após criar a nego
     fetch: async (url, options = {}) => {
       requests.push({ url: String(url), options });
       if (String(url).includes("/deal_pipelines")) {
-        return response({ deal_pipelines: [{ id: "pipeline-parceiros", name: "Parceiros" }] });
+        return response({ deal_pipelines: [{ id: "pipeline-parceiros", name: partnerPipelineName }] });
       }
       if (String(url).includes("/deal_stages")) {
         return response({ deal_stages: [{ id: "stage-novo", name: "Novo lead" }] });
@@ -264,8 +269,8 @@ test("rota de parceiros falha fechada quando o funil é ausente ou ambíguo", as
     fetch: async (url) => {
       requests.push(String(url));
       return response({ deal_pipelines: [
-        { id: "one", name: "Parceiros" },
-        { id: "two", name: "Parceiros" },
+        { id: "one", name: partnerPipelineName },
+        { id: "two", name: partnerPipelineName },
       ] });
     },
   });
