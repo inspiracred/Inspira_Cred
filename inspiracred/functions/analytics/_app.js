@@ -877,7 +877,7 @@ async function sendLeadToRD(event, env, leadId) {
 }
 
 const RD_PARTNER_PIPELINE_NAME = "Parceiros - Captação e Formalização";
-const RD_PARTNER_STAGE_NAME = "Novo lead";
+const RD_PARTNER_STAGE_NAME = "Novo parceiro";
 const RD_PARTNER_ROLE_FIELD_LABEL = "Área de atuação";
 let rdPartnerDestinationCache = null;
 let rdPartnerRoleFieldsCache = null;
