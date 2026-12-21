@@ -78,6 +78,8 @@ export async function onRequest(context) {
   if (sub === "/api/journey" && request.method === "GET") return handleJourney(request, env);
   if (sub === "/api/heatmap" && request.method === "GET") return cachedReport(request, env, handleHeatmap);
   if (sub === "/api/pagemap" && request.method === "GET") return cachedReport(request, env, handlePageMap);
+  if (sub === "/api/b2c-media" && request.method === "GET") return cachedReport(request, env, handleB2CMedia);
+  if (sub === "/api/b2c-funnel" && request.method === "GET") return cachedReport(request, env, handleB2CFunnel);
   if (sub === "/api/campaigns" && request.method === "GET") return cachedReport(request, env, handleCampaigns);
   if (sub === "/api/health" && request.method === "GET") return cachedReport(request, env, handleHealth);
   if (sub === "/api/meta-test" && request.method === "GET") return handleMetaTest(request, env);
@@ -3074,6 +3076,175 @@ async function handleHeatmap(request, env) {
   });
 }
 
+
+const B2C_PIPELINE = "6a8c96abcbaeaf0020f79f42";
+const B2C_UTM = "6a60410bb3c062002464c426";
+const B2C_EXCLUDED = new Set(["6a8da916f50ab80024c56396", "6a8da9103212ff002ceb3cd8"]);
+const B2C_BATCH = 36;
+
+function b2cDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) return NaN;
+  const time = Date.parse(value + "T00:00:00-03:00");
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value ? time : NaN;
+}
+
+function b2cDealFacts(deal) {
+  if ((deal.deal_pipeline?.id || deal.deal_stage?.deal_pipeline_id) !== B2C_PIPELINE) return;
+  const utm = decodeAttributionLabel(deal.deal_custom_fields?.find((field) => field.custom_field_id === B2C_UTM)?.value);
+  const partner = /(?:^|[^a-z])parceir[oa]s?(?:[^a-z]|$)/;
+  if ([utm, deal.campaign?.name].some((name) => partner.test(normalizeRDName(name)))) return;
+  return {
+    utm,
+    excluded: deal.win === false && B2C_EXCLUDED.has(deal.deal_lost_reason_id),
+    history: deal.deal_stage_histories.map((event) => [event.deal_stage_id, Date.parse(event.start_date)]),
+  };
+}
+
+function b2cCampaignName(value, aliases) {
+  const name = decodeAttributionLabel(value);
+  const canonical = aliases.get(normalizeRDName(name)) || name;
+  return canonical === "[Leads_LP]_04/09" ? "03/09 + 04/09" : canonical;
+}
+
+async function handleB2CMedia(request, env) {
+  const params = new URL(request.url).searchParams;
+  const start = params.get("start"), end = params.get("end");
+  const headers = { "Cache-Control": "private, no-store" };
+  if (!Number.isFinite(b2cDate(start)) || !Number.isFinite(b2cDate(end)) || start > end) {
+    return json({ error: "invalid_range" }, 400, headers);
+  }
+  const [meta, aliasList] = await Promise.all([fetchMetaAdInsights(env, start, end), loadMetaCampaignAliases(env)]);
+  if (!meta.ok) return json({ error: "meta_unavailable" }, 503, headers);
+  const aliases = new Map(aliasList.map((alias) => [normalizeRDName(alias.raw_name), alias.canonical_name]));
+  const byCampaign = new Map();
+  for (const row of meta.rows) {
+    const name = normalizeRDName(b2cCampaignName(row.campaign_name, aliases));
+    if (!name || !row.campaign_id) continue;
+    if (!byCampaign.has(name)) byCampaign.set(name, new Map());
+    const ids = byCampaign.get(name);
+    ids.set(row.campaign_id, (ids.get(row.campaign_id) || 0) + row.spend);
+  }
+  const spend = [...byCampaign].filter(([name, ids]) => ids.size === 1 || name === "03/09 + 04/09")
+    .map(([name, ids]) => [name, [...ids.values()].reduce((sum, amount) => sum + amount, 0)]);
+  return json({ spend }, 200, headers);
+}
+
+function countB2CDeal(facts, stages, aliases, groups) {
+  if (!facts) return;
+  const { utm, excluded, history } = facts;
+  const name = b2cCampaignName(utm, aliases) || "Sem UTM";
+  const key = normalizeRDName(name);
+  const group = groups.get(key) || {
+    name, entered: 0, excluded: 0, reached: Array(stages.length).fill(0), advanced: Array(stages.length).fill(0),
+  };
+  groups.set(key, group);
+  group.entered++;
+  if (excluded) {
+    group.excluded++;
+    return;
+  }
+  const first = new Map(), last = new Map();
+  for (const [id, time] of history) {
+    if (!Number.isFinite(time)) continue;
+    first.set(id, Math.min(first.get(id) ?? Infinity, time));
+    last.set(id, Math.max(last.get(id) ?? -Infinity, time));
+  }
+  stages.forEach(({ id }, index) => {
+    if (!first.has(id)) return;
+    group.reached[index]++;
+    if (index && last.get(id) > first.get(stages[index - 1].id)) group.advanced[index]++;
+  });
+}
+
+async function handleB2CFunnel(request, env) {
+  const token = env.RD_CRM_API_TOKEN;
+  const headers = { "Cache-Control": "private, no-store" };
+  if (!token) return json({ error: "rd_not_configured" }, 503, headers);
+  const params = new URL(request.url).searchParams;
+  const start = params.get("start"), end = params.get("end"), cursor = params.get("cursor");
+  const from = b2cDate(start), to = b2cDate(end);
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to < from || (cursor && cursor.length > 400)) {
+    return json({ error: "invalid_range" }, 400, headers);
+  }
+  const query = new URLSearchParams({
+    deal_pipeline_id: B2C_PIPELINE, created_at_period: "true",
+    start_date: start + "T00:00:00-03:00", end_date: end + "T23:59:59.999-03:00",
+    limit: String(B2C_BATCH), order: "created_at", direction: "desc",
+  });
+  if (cursor) query.set("next_page", cursor);
+  async function read(path) {
+    const result = await rdCrmRequest(path, token, { signal: AbortSignal.timeout(12000), redirect: "error" });
+    if (!result.ok || !result.body) {
+      const error = new Error("rd_unavailable");
+      error.status = result.status;
+      throw error;
+    }
+    return result.body;
+  }
+
+  try {
+    const [list, stageList, aliasList] = await Promise.all([
+      read("deals?" + query),
+      read("deal_stages?deal_pipeline_id=" + B2C_PIPELINE + "&limit=100"),
+      loadMetaCampaignAliases(env),
+    ]);
+    const stages = rdListFromResponse(stageList, ["deal_stages", "stages"])
+      .sort((a, b) => a.order - b.order).map((stage) => ({ id: stage.id || stage._id, name: stage.name }));
+    if (!stages.length || !Array.isArray(list.deals) || list.deals.length > B2C_BATCH ||
+        (list.has_more && (!list.next_page || String(list.next_page) === cursor))) throw new Error("rd_invalid_response");
+    const aliases = new Map(aliasList.map((alias) => [normalizeRDName(alias.raw_name), alias.canonical_name]));
+    const groups = new Map();
+    const scoped = list.deals.filter((deal) => {
+      const time = Date.parse(deal.created_at);
+      return time >= from && time < to + 86400000;
+    });
+    const known = new Map();
+    const writes = [];
+    if (env.DB && scoped.length) {
+      try {
+        const ids = scoped.map((deal) => deal.id || deal._id);
+        const sql = "SELECT deal_id, source_updated_at, facts FROM b2c_funnel_history WHERE deal_id IN (" + ids.map(() => "?").join(",") + ")";
+        const { results } = await env.DB.prepare(sql).bind(...ids).all();
+        for (const row of results) known.set(row.deal_id, row);
+      } catch (_) { /* consulta em tempo real se o cache estiver indisponível */ }
+    }
+    let offset = 0, failure = null;
+    await Promise.all(Array.from({ length: Math.min(5, scoped.length) }, async () => {
+      while (offset < scoped.length && !failure) {
+        const item = scoped[offset++], id = item.id || item._id, updated = Date.parse(item.updated_at);
+        const saved = known.get(id);
+        try {
+          if (saved && saved.source_updated_at >= updated) {
+            countB2CDeal(JSON.parse(saved.facts), stages, aliases, groups);
+            continue;
+          }
+          const detail = await read("deals/" + encodeURIComponent(id));
+          const deal = detail.deal || detail;
+          if (!Array.isArray(deal.deal_stage_histories)) throw new Error("rd_history_unavailable");
+          const facts = b2cDealFacts(deal) || null;
+          const sourceUpdated = Date.parse(deal.updated_at);
+          if (Number.isFinite(sourceUpdated)) writes.push([id, sourceUpdated, JSON.stringify(facts)]);
+          countB2CDeal(facts, stages, aliases, groups);
+        } catch (error) { failure ||= error; }
+      }
+    }));
+    if (env.DB && writes.length) {
+      try {
+        const upsert = env.DB.prepare("INSERT INTO b2c_funnel_history(deal_id, source_updated_at, facts) VALUES (?,?,?) " +
+          "ON CONFLICT(deal_id) DO UPDATE SET source_updated_at=excluded.source_updated_at, facts=excluded.facts " +
+          "WHERE excluded.source_updated_at >= b2c_funnel_history.source_updated_at");
+        await env.DB.batch(writes.map((args) => upsert.bind(...args)));
+      } catch (_) { /* cache opcional */ }
+    }
+    if (failure) throw failure;
+    return json({ stages, groups: [...groups.values()], processed: list.deals.length, total: Number(list.total) || 0,
+      cursor: list.has_more ? String(list.next_page) : null }, 200, headers);
+  } catch (error) {
+    if (error.status === 429) return json({ error: "rd_rate_limit" }, 429, { ...headers, "Retry-After": "60" });
+    return json({ error: "rd_unavailable" }, 503, headers);
+  }
+}
+
 function json(obj, status = 200, extra = {}) {
   return new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json; charset=utf-8", ...extra } });
 }
@@ -3138,6 +3309,10 @@ const DASHBOARD_HTML = `<!doctype html>
   .tab.active{color:var(--blue);background:#fff;border-color:#fff;box-shadow:0 10px 24px rgba(0,0,0,.16)}
   .tab.active .ico{background:var(--orange-soft);color:var(--orange)}
   .wrap{padding:22px 26px;max-width:1240px;margin:0 auto}
+  .view-b2c #scope,.view-b2c #pageWrap,.view-b2c #srcWrap,.view-b2c #openPage,.view-b2c #saveFilter{display:none}
+  .b2c-meter{height:4px;width:min(135px,100%);background:rgba(103,135,121,.18);border-radius:4px;margin-top:6px;overflow:hidden}
+  .b2c-meter span{display:block;height:100%;background:#318469}
+  #tab-b2c td small{white-space:nowrap}
   .scope{font-size:12.5px;color:var(--muted);margin-bottom:18px}
   .scope b{color:var(--blue)}
   .dash-hero{display:flex;align-items:flex-end;justify-content:space-between;gap:18px;margin:2px 0 20px}
@@ -3425,12 +3600,31 @@ const DASHBOARD_HTML = `<!doctype html>
   <button class="tab" id="tabbtn-overview" onclick="showTab('overview')"><span class="ico">▦</span><span class="txt">Visão geral</span></button>
   <button class="tab" id="tabbtn-leads" onclick="showTab('leads')"><span class="ico">◉</span><span class="txt">Leads</span></button>
   <button class="tab" id="tabbtn-campaigns" onclick="showTab('campaigns')"><span class="ico">↗</span><span class="txt">Campanhas</span></button>
+  <button class="tab" id="tabbtn-b2c" onclick="showTab('b2c')"><span class="ico">⇣</span><span class="txt">Funil B2C</span></button>
   <button class="tab" id="tabbtn-heatmap" onclick="showTab('heatmap')"><span class="ico">⌖</span><span class="txt">Mapa de calor</span></button>
   <button class="tab" id="tabbtn-health" onclick="showTab('health')"><span class="ico">✓</span><span class="txt">Saúde do tracking</span></button>
   <div class="side-help">Visão executiva primeiro, detalhe operacional nas abas. Bom pra abrir na TV e bater o olho sem garimpar tabela.</div>
 </div>
 <div class="wrap">
   <div class="scope" id="scope"></div>
+
+  <section class="tab-section" id="tab-b2c" style="display:none">
+    <div class="dash-hero"><div><h1>Funil B2C</h1><p>Avanço dos negócios de garantia de imóvel captados no período selecionado.</p></div></div>
+    <p id="b2cStatus" role="status" aria-live="polite" class="hint"></p>
+    <div id="b2cResult" hidden>
+      <div class="kpis metric-strip" id="b2cKpis"></div>
+      <div class="card">
+        <div class="h2row"><h2>Etapas do CRM</h2><label>Campanha <select id="b2cCampaign"></select></label></div>
+        <p class="hint">A taxa sobre a base usa todos os negócios comerciais captados no período. A taxa da etapa anterior exige passagem registrada pelas duas etapas, nessa ordem. O CRM permite pular etapas. Os negócios mais recentes tiveram menos tempo para avançar.</p>
+        <div style="overflow-x:auto"><table><thead><tr><th>Etapa</th><th>Chegaram</th><th>% da base</th><th>% da etapa anterior</th></tr></thead><tbody id="b2cStages"></tbody></table></div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <div class="h2row"><h2>Avanço por campanha</h2><label>Etapa <select id="b2cCompare"></select></label></div>
+        <p class="hint">O custo por avanço usa o investimento da Meta no período, quando a UTM do CRM corresponde ao nome ou ao alias da campanha.</p>
+        <div style="overflow-x:auto"><table><thead><tr><th>Campanha</th><th>Base comercial</th><th>Chegaram</th><th>% da base</th><th>Investimento Meta</th><th>Custo por avanço</th></tr></thead><tbody id="b2cCampaignRows"></tbody></table></div>
+      </div>
+    </div>
+  </section>
 
   <section class="tab-section" id="tab-overview">
     <div class="dash-hero">
@@ -3756,10 +3950,14 @@ function badge(s){if(s==="ok")return '<span class="pill ok">entregue</span>';if(
 
 function showTab(name){
   activeTab=name;
-  ["overview","leads","campaigns","heatmap","health"].forEach(function(t){
+  ["overview","leads","campaigns","b2c","heatmap","health"].forEach(function(t){
     document.getElementById("tab-"+t).style.display=(t===name)?"block":"none";
     document.getElementById("tabbtn-"+t).classList.toggle("active",t===name);
   });
+  var leavingB2C=document.body.classList.contains("view-b2c")&&name!=="b2c";
+  document.body.classList.toggle("view-b2c",name==="b2c");
+  if(leavingB2C)loadAll();
+  if(name==="b2c")loadB2CFunnel(false);
   if(name==="heatmap")loadClarityEmbed();
   setTimeout(function(){if(dailyChart){try{dailyChart.resize()}catch(e){}}},30);
 }
@@ -3791,7 +3989,117 @@ function currentRange(){
   }
   return {start:daysAgo(parseInt(v)-1),end:new Date().toISOString().slice(0,10),rotulo:"últimos "+v+" dias"};
 }
+
+var b2cLoad=null, b2cData=null, b2cDateKey="";
+function b2cRange(){
+  var days=Number(document.getElementById("rangeSel").value);
+  if(!days)return currentRange();
+  var end=new Intl.DateTimeFormat("en-CA",{timeZone:"America/Sao_Paulo",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());
+  return {start:new Date(Date.parse(end+"T00:00:00Z")-(days-1)*86400000).toISOString().slice(0,10),end:end};
+}
+function b2cMoney(value){return Number.isFinite(value)?value.toLocaleString("pt-BR",{style:"currency",currency:"BRL"}):"—";}
+function b2cPercent(n,d){return d?(100*n/d).toLocaleString("pt-BR",{minimumFractionDigits:1,maximumFractionDigits:1})+"%":"—";}
+function b2cSum(groups,length){
+  return groups.reduce(function(acc,row){
+    acc.entered+=row.entered;
+    acc.excluded+=row.excluded;
+    row.reached.forEach(function(n,i){acc.reached[i]+=n;acc.advanced[i]+=row.advanced[i];});
+    return acc;
+  },{entered:0,excluded:0,reached:Array(length).fill(0),advanced:Array(length).fill(0)});
+}
+async function loadB2CFunnel(force){
+  var period=b2cRange(), key=period.start+"/"+period.end;
+  if(!force&&key===b2cDateKey&&(b2cData||b2cLoad))return;
+  if(b2cLoad)b2cLoad.abort();
+  var controller=new AbortController();
+  b2cLoad=controller;b2cData=null;b2cDateKey=key;
+  var status=document.getElementById("b2cStatus"), result=document.getElementById("b2cResult");
+  var groups=new Map(), cursor="", seen=new Set(), stages=null, processed=0, total=0;
+  var media=fetch("/analytics/api/b2c-media?"+new URLSearchParams(period),{signal:controller.signal})
+    .then(function(res){return res.ok?res.json():null;}).catch(function(){return null;});
+  result.hidden=true;
+  try{
+    do{
+      status.textContent=processed?"Histórico consultado de "+pretty(processed)+(total?" de "+pretty(total):"")+" negócios…":"Consultando o CRM…";
+      var q=new URLSearchParams({start:period.start,end:period.end});
+      if(cursor)q.set("cursor",cursor);
+      var response;
+      for(var attempt=0;attempt<4;attempt++){
+        response=await fetch("/analytics/api/b2c-funnel?"+q,{signal:controller.signal});
+        if((response.status!==429&&response.status!==503)||attempt===3)break;
+        var delay=response.status===429?60000:2500;
+        if(response.status===429)status.textContent="Aguardando o limite de consultas do RD Station… "+pretty(processed)+" negócios consultados.";
+        await new Promise(function(resolve){
+          function stop(){clearTimeout(timer);resolve();}
+          var timer=setTimeout(function(){controller.signal.removeEventListener("abort",stop);resolve();},delay);
+          controller.signal.addEventListener("abort",stop,{once:true});
+        });
+      }
+      var data=await response.json();
+      if(!response.ok)throw Error(data.error||"rd_unavailable");
+      if(stages&&stages.map(function(s){return s.id;}).join()!==data.stages.map(function(s){return s.id;}).join())throw Error("rd_unavailable");
+      stages=data.stages;
+      data.groups.forEach(function(row){
+        var label=row.name.toLocaleLowerCase("pt-BR"), previous=groups.get(label);
+        groups.set(label,previous?Object.assign(b2cSum([previous,row],stages.length),{name:previous.name}):row);
+      });
+      processed+=data.processed;total=data.total||total;cursor=data.cursor;
+      if(seen.has(cursor))throw Error("rd_unavailable");
+      if(cursor)seen.add(cursor);
+    }while(cursor);
+    if(controller.signal.aborted)return;
+    b2cData={stages:stages,groups:Array.from(groups.values()).sort(function(a,b){return b.entered-a.entered||a.name.localeCompare(b.name,"pt-BR");})};
+    var campaign=document.getElementById("b2cCampaign"), compare=document.getElementById("b2cCompare");
+    var previousCampaign=b2cData.groups.findIndex(function(row){return row.name===campaign.dataset.selected;});
+    var previousStage=compare.value;
+    campaign.innerHTML='<option value="">Todas as campanhas</option>'+b2cData.groups.map(function(row,i){return '<option value="'+i+'">'+esc(row.name)+'</option>';}).join("");
+    campaign.value=previousCampaign>=0?String(previousCampaign):"";
+    compare.innerHTML=stages.map(function(s,i){return '<option value="'+i+'">'+esc(s.name)+'</option>';}).join("");
+    compare.value=previousStage!==""&&stages[Number(previousStage)]?previousStage:String(Math.max(0,stages.findIndex(function(s){return /protocolado/i.test(s.name);})));
+    status.textContent="Entradas de "+period.start.split("-").reverse().join("/")+" a "+period.end.split("-").reverse().join("/")+" · Horário de Brasília";
+    result.hidden=false;
+    renderB2CFunnel();
+    var current=b2cData;
+    media.then(function(network){
+      if(b2cData!==current||!network)return;
+      current.spend=new Map(network.spend);
+      renderB2CFunnel();
+    });
+  }catch(error){
+    if(controller.signal.aborted)return;
+    status.textContent=error.message==="rd_rate_limit"?"O RD Station limitou a consulta. Tente atualizar em instantes.":
+      "Não foi possível carregar o histórico completo. Clique em Atualizar para tentar novamente.";
+  }finally{
+    if(b2cLoad===controller)b2cLoad=null;
+  }
+}
+function renderB2CFunnel(){
+  if(!b2cData)return;
+  var select=document.getElementById("b2cCampaign"), stages=b2cData.stages, groups=b2cData.groups;
+  var selected=select.value===""?null:groups[Number(select.value)];
+  select.dataset.selected=selected?selected.name:"";
+  var data=selected||b2cSum(groups,stages.length), base=data.entered-data.excluded;
+  document.getElementById("b2cKpis").innerHTML=[["Negócios que entraram",data.entered],["Base comercial",base],["Testes ou duplicados",data.excluded]].map(function(item){
+    return '<div class="kpi"><div class="label">'+item[0]+'</div><div class="val">'+pretty(item[1])+'</div></div>';
+  }).join("");
+  document.getElementById("b2cStages").innerHTML=stages.map(function(stage,i){
+    var reached=data.reached[i],n=data.advanced[i],prev=i?data.reached[i-1]:0;
+    return '<tr><td>'+esc(stage.name)+'<div class="b2c-meter" aria-hidden="true"><span style="width:'+(base?100*reached/base:0)+'%"></span></div></td><td>'+pretty(reached)+'</td><td>'+b2cPercent(reached,base)+'</td><td>'+(prev?b2cPercent(n,prev)+' <small>('+pretty(n)+'/'+pretty(prev)+')</small>':"—")+'</td></tr>';
+  }).join("");
+  var stage=Number(document.getElementById("b2cCompare").value);
+  document.getElementById("b2cCampaignRows").innerHTML=groups.slice().sort(function(a,b){
+    return b.reached[stage]-a.reached[stage]||b.entered-a.entered;
+  }).map(function(row){
+    var n=row.entered-row.excluded;
+    var key=row.name.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();
+    var spend=b2cData.spend?.get(key), reached=row.reached[stage];
+    return '<tr><td>'+esc(row.name)+'</td><td>'+pretty(n)+'</td><td>'+pretty(reached)+'</td><td>'+b2cPercent(reached,n)+
+      '</td><td>'+b2cMoney(spend)+'</td><td>'+b2cMoney(reached&&Number.isFinite(spend)?spend/reached:undefined)+'</td></tr>';
+  }).join("")||'<tr><td colspan="6">Nenhum negócio B2C no período.</td></tr>';
+}
+
 function loadAll(){
+  if(activeTab==="b2c"){loadB2CFunnel(false);return;}
   var r=currentRange();
   var page=currentPage(), pages=currentPageList();
   var src=currentSrc();
@@ -5378,7 +5686,9 @@ var KIND_OPTS=[
 mselInit("kind",{rotulo:"Classificação",inicial:[],vazio:"todas",fixo:true,onApply:function(){renderLeads();}});
 mselSetOptions("kind",KIND_OPTS);
 
-document.getElementById("refresh").addEventListener("click",loadAll);
+document.getElementById("b2cCampaign").addEventListener("change",renderB2CFunnel);
+document.getElementById("b2cCompare").addEventListener("change",renderB2CFunnel);
+document.getElementById("refresh").addEventListener("click",function(){if(activeTab==="b2c")loadB2CFunnel(true);else loadAll();});
 document.getElementById("rangeSel").addEventListener("change",function(){
   var custom=this.value==="custom";
   document.getElementById("customRange").style.display=custom?"inline-flex":"none";
