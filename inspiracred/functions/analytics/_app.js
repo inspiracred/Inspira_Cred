@@ -102,6 +102,57 @@ function d1FailureCode(error) {
   return "d1_unavailable";
 }
 
+// Only an explicit quota rejection can switch the initial insert to RD.
+function isD1DailyRowLimit(error) {
+  const detail = [error?.message, error?.cause?.message].filter(Boolean).join(" ");
+  return /(?:daily|quota).*(?:row(?:s| read| write)|read limit|write limit)|(?:rows? (?:read|writ(?:e|ten))).*(?:daily|quota|limit exceeded)/i.test(detail);
+}
+
+const landingRDInFlight = new Map();
+const LANDING_RD_RECEIPT_TTL = 86400;
+
+function landingRDKey(id) {
+  return "lead-rd-fallback:v1:" + id;
+}
+
+async function landingRDReceipt(env, id) {
+  const key = landingRDKey(id);
+  if (await env.KV.get(key + ":accepted")) return "accepted";
+  if (await env.KV.get(key + ":pending")) return "pending";
+  return null;
+}
+
+function landingRDResponse(status, cors) {
+  if (status === "accepted") return json({ success: true }, 200, cors);
+  return json({ error: "Não foi possível confirmar o envio agora. Tente novamente em instantes." }, 503, cors);
+}
+
+async function sendLandingLeadOnD1Limit(event, env, id) {
+  if (!env.KV || !env.RD_STATION_TOKEN || !shouldSendLeadToRD(event.lead_kind)) return null;
+  const active = landingRDInFlight.get(id);
+  if (active) return active;
+
+  const key = landingRDKey(id);
+  const attempt = (async () => {
+    const prior = await landingRDReceipt(env, id);
+    if (prior) return prior;
+    // Registra apenas o estado do envio. A mesma chave não precisa de duas
+    // gravações imediatas e uma resposta ambígua fica pendente sem novo POST.
+    const options = { expirationTtl: LANDING_RD_RECEIPT_TTL };
+    await env.KV.put(key + ":pending", "1", options);
+    const result = await sendLeadToRD(event, env);
+    if (result === "ok") {
+      try { await env.KV.put(key + ":accepted", "1", options); } catch (_) { /* O RD já confirmou o envio. */ }
+      return "accepted";
+    }
+    if (/^http_(400|401|403|404|422|429)$/.test(result)) await env.KV.delete(key + ":pending");
+    return null;
+  })().catch(() => null);
+  landingRDInFlight.set(id, attempt);
+  try { return await attempt; }
+  finally { landingRDInFlight.delete(id); }
+}
+
 // Relatorios agregados: cache privado curto no KV existente, sempre apos o guard
 // de autenticacao. Leads, jornadas e vendas com dados pessoais NUNCA entram aqui.
 // Nao usa caches.default/CDN: uma resposta autenticada jamais vira cache publico.
@@ -340,7 +391,7 @@ async function handleTrack(request, env, cors, context) {
         if (isPartner && (typeof event.partner_role !== "string" || !event.partner_role.trim())) {
           return json({ error: "Informe sua área de atuação." }, 422, cors);
         }
-        const partnerSubmissionId = isPartner ? normalizePartnerSubmissionId(event.event_id) : "";
+        const partnerSubmissionId = isPartner ? normalizeLeadSubmissionId(event.event_id) : "";
         const partnerMetaEnabled = !!partnerSubmissionId && env.META_PARTNER_LEAD_ENABLED !== "false" &&
           String(env.META_PIXEL_ID) === "3021870508000260" && !!env.META_ACCESS_TOKEN &&
           new URL(request.url).origin === "https://nova.inspiracred.com.br" &&
@@ -348,6 +399,17 @@ async function handleTrack(request, env, cors, context) {
 
         const valueLimitError = validateLeadValueLimits(event);
         if (valueLimitError) return json({ error: valueLimitError }, 422, cors);
+
+        const landingForm = event.source === "landing_page" && event.form_type === "home_equity_simulator";
+        const landingSubmissionId = landingForm && typeof event.event_id === "string"
+          ? normalizeLeadSubmissionId(event.event_id) || (/^e_[a-z0-9]{6,20}_[a-z0-9]{6,15}$/.test(event.event_id) ? event.event_id : "")
+          : "";
+        if (landingSubmissionId && event.submission_retry === true && env.KV) {
+          let receipt;
+          try { receipt = await landingRDReceipt(env, landingSubmissionId); }
+          catch (_) { return landingRDResponse(null, cors); }
+          if (receipt) return landingRDResponse(receipt, cors);
+        }
 
         const leadCookies = parseCookies(request.headers.get("Cookie") || "");
         const leadUA = request.headers.get("User-Agent") || "";
@@ -418,7 +480,12 @@ async function handleTrack(request, env, cors, context) {
         // protege tanto essa tentativa quanto a repetição do envio pelo formulário.
         let leadInsert;
         try { leadInsert = await insertLead(); }
-        catch (e) { leadInsert = await insertLead(); }
+        catch (error) {
+          if (landingSubmissionId && isD1DailyRowLimit(error)) {
+            return landingRDResponse(await sendLandingLeadOnD1Limit(event, env, landingSubmissionId), cors);
+          }
+          leadInsert = await insertLead();
+        }
         let leadId = leadInsert.meta && leadInsert.meta.last_row_id;
         if (isPartner && leadInsert.success === false) throw new Error("Falha ao gravar cadastro");
         if (partnerSubmissionId && leadInsert.meta?.changes === 0) {
@@ -637,7 +704,7 @@ function normalizeLeadKind(event) {
   return "home_equity";
 }
 
-function normalizePartnerSubmissionId(value) {
+function normalizeLeadSubmissionId(value) {
   return typeof value === "string" && /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(value)
     ? value.toLowerCase()
     : "";
@@ -729,8 +796,8 @@ function rdTags(event) {
 async function sendLeadToRD(event, env, leadId) {
   const cfg = RD_PAGE_CONFIG[event.source];
   const isPartner = event.source === "parceiros_lp";
-  if (!cfg) return;
-  if (!env.RD_STATION_TOKEN && !(isPartner && env.RD_CRM_API_TOKEN)) return;
+  if (!cfg) return "no_config";
+  if (!env.RD_STATION_TOKEN && !(isPartner && env.RD_CRM_API_TOKEN)) return "no_token";
 
   // Contrato RD: telefone internacional e cf_whatsapp_com_ddd nacional.
   // Remove DDIs 55 excedentes sem confundir o DDD 55 e omite entradas inválidas.
@@ -854,6 +921,7 @@ async function sendLeadToRD(event, env, leadId) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
+        ...(leadId == null ? { signal: AbortSignal.timeout(8000) } : {}),
       });
       marketingStatus = res.ok ? "ok" : `http_${res.status}`;
     } catch (e) {
@@ -871,11 +939,12 @@ async function sendLeadToRD(event, env, leadId) {
       ? "ok"
       : `marketing_${marketingStatus}|crm_${crmStatus}`.slice(0, 120);
   }
-  try {
-    await env.DB.prepare(`UPDATE leads SET rd_status = ? WHERE id = ?`).bind(status, leadId).run();
-  } catch (e) {
-    // não deixa uma falha de log derrubar o fan-out
+  if (leadId != null) {
+    try {
+      await env.DB.prepare(`UPDATE leads SET rd_status = ? WHERE id = ?`).bind(status, leadId).run();
+    } catch (e) { /* A falha do registro não altera a resposta do RD. */ }
   }
+  return status;
 }
 
 const RD_PARTNER_PIPELINE_NAME = "Parceiros - Captação e Formalização";
@@ -1495,7 +1564,7 @@ async function queueStandardMetaEvent(event, eventName, request, env, context) {
   event.fbc = evId.fbc;
   event.fbclid = evId.fbclid;
   event.click_ts = evId.clickTs;
-  const partnerPageViewId = isPartnerPageView ? normalizePartnerSubmissionId(event.event_id) : "";
+  const partnerPageViewId = isPartnerPageView ? normalizeLeadSubmissionId(event.event_id) : "";
   context.waitUntil(sendCustomEventToMeta(event, env, {
     partnerPageViewId,
     clientIp: request.headers.get("CF-Connecting-IP") || "",
