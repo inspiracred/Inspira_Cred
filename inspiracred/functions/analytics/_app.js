@@ -3302,7 +3302,6 @@ const DASHBOARD_HTML = `<!doctype html>
   .side-mark .brand{font-family:"Instrument Sans","Inter",sans-serif;font-size:22px;font-weight:850;color:#fff;letter-spacing:-.03em}
   .side-mark .brand span{color:var(--orange)}
   .side-mark small{display:block;margin-top:4px;color:rgba(255,255,255,.62);font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
-  .side-help{margin-top:auto;padding:12px;border:1px solid rgba(255,255,255,.12);border-radius:15px;background:rgba(255,255,255,.07);color:rgba(255,255,255,.72);font-size:11.5px;line-height:1.45}
   .tab{display:flex;align-items:center;gap:10px;width:100%;padding:11px 12px;font-size:13.5px;font-weight:750;color:rgba(255,255,255,.72);background:transparent;border:1px solid transparent;border-radius:13px;text-align:left}
   .tab .ico{width:22px;height:22px;display:inline-flex;align-items:center;justify-content:center;border-radius:8px;background:rgba(255,255,255,.08);font-size:13px}
   .tab:hover{color:#fff;background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.12)}
@@ -3552,7 +3551,7 @@ const DASHBOARD_HTML = `<!doctype html>
   .tl-sub{font-size:12px;color:var(--muted);word-break:break-word}
   .tl-kind{display:inline-block;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--blue);margin-right:6px}
   @media(max-width:1180px){.overview-modules{grid-template-columns:repeat(3,minmax(0,1fr))}}
-  @media(max-width:980px){body{padding-left:76px}.tabs{width:76px;padding:12px 9px}.side-mark{padding:6px 4px 12px}.side-mark .brand{font-size:0}.side-mark .brand:before{content:"IC";font-size:18px}.side-mark small,.side-help,.tab .txt{display:none}.tab{justify-content:center;padding:12px 8px}.tab .ico{width:28px;height:28px}.overview-grid,.lead-visual-grid,.camp-grid{grid-template-columns:1fr}.metric-strip{grid-template-columns:repeat(2,minmax(0,1fr))}.dash-hero{align-items:flex-start;flex-direction:column}.hero-meta{justify-content:flex-start}.clarity-frame-wrap{height:calc(100vh - 210px);min-height:650px}}
+  @media(max-width:980px){body{padding-left:76px}.tabs{width:76px;padding:12px 9px}.side-mark{padding:6px 4px 12px}.side-mark .brand{font-size:0}.side-mark .brand:before{content:"IC";font-size:18px}.side-mark small,.tab .txt{display:none}.tab{justify-content:center;padding:12px 8px}.tab .ico{width:28px;height:28px}.overview-grid,.lead-visual-grid,.camp-grid{grid-template-columns:1fr}.metric-strip{grid-template-columns:repeat(2,minmax(0,1fr))}.dash-hero{align-items:flex-start;flex-direction:column}.hero-meta{justify-content:flex-start}.clarity-frame-wrap{height:calc(100vh - 210px);min-height:650px}}
   @media(max-width:760px){.grid,.traffic-top,.signal-grid{grid-template-columns:1fr}.overview-modules{grid-template-columns:1fr}.wrap{padding:18px 16px}header{padding:12px 16px}.controls{width:100%}.controls select{max-width:100%}
     .am-head{display:none}.am-row{grid-template-columns:28px minmax(0,1fr) repeat(2,minmax(56px,1fr));row-gap:9px}.am-row .am-go{display:none}.am-row .am-main{grid-column:2/-1}.am-levels{width:100%}.am-level{flex:1;justify-content:center}}
 </style>
@@ -3603,7 +3602,6 @@ const DASHBOARD_HTML = `<!doctype html>
   <button class="tab" id="tabbtn-b2c" onclick="showTab('b2c')"><span class="ico">⇣</span><span class="txt">Funil B2C</span></button>
   <button class="tab" id="tabbtn-heatmap" onclick="showTab('heatmap')"><span class="ico">⌖</span><span class="txt">Mapa de calor</span></button>
   <button class="tab" id="tabbtn-health" onclick="showTab('health')"><span class="ico">✓</span><span class="txt">Saúde do tracking</span></button>
-  <div class="side-help">Visão executiva primeiro, detalhe operacional nas abas. Bom pra abrir na TV e bater o olho sem garimpar tabela.</div>
 </div>
 <div class="wrap">
   <div class="scope" id="scope"></div>
