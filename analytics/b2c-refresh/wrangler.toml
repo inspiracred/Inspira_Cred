@@ -1,0 +1,13 @@
+name = "inspiracred-b2c-refresh"
+main = "index.mjs"
+compatibility_date = "2026-12-22"
+
+[vars]
+ANALYTICS_ORIGIN = "https://nova.inspiracred.com.br"
+
+[triggers]
+crons = ["0 9 * * *"]
+
+[[kv_namespaces]]
+binding = "KV"
+id = "3b597f3a485b4ce29ba131f34f0474c0"

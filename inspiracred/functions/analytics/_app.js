@@ -61,6 +61,7 @@ export async function onRequest(context) {
 
 
   // Login próprio (tela nossa) — o POST tem que rodar ANTES do guard de autenticação.
+  if (sub === "/internal/b2c-sync-page" && request.method === "POST") return handleB2CSyncPage(request, env);
   if (sub === "/login" && request.method === "POST") return handleLogin(request, env);
   if (sub === "/logout") return handleLogout();
 
@@ -78,8 +79,7 @@ export async function onRequest(context) {
   if (sub === "/api/journey" && request.method === "GET") return handleJourney(request, env);
   if (sub === "/api/heatmap" && request.method === "GET") return cachedReport(request, env, handleHeatmap);
   if (sub === "/api/pagemap" && request.method === "GET") return cachedReport(request, env, handlePageMap);
-  if (sub === "/api/b2c-media" && request.method === "GET") return cachedReport(request, env, handleB2CMedia);
-  if (sub === "/api/b2c-funnel" && request.method === "GET") return cachedReport(request, env, handleB2CFunnel);
+  if (sub === "/api/b2c-funnel" && request.method === "GET") return handleB2CSnapshot(env);
   if (sub === "/api/campaigns" && request.method === "GET") return cachedReport(request, env, handleCampaigns);
   if (sub === "/api/health" && request.method === "GET") return cachedReport(request, env, handleHealth);
   if (sub === "/api/meta-test" && request.method === "GET") return handleMetaTest(request, env);
@@ -3106,74 +3106,75 @@ function b2cCampaignName(value, aliases) {
   return canonical === "[Leads_LP]_04/09" ? "03/09 + 04/09" : canonical;
 }
 
-async function handleB2CMedia(request, env) {
-  const params = new URL(request.url).searchParams;
-  const start = params.get("start"), end = params.get("end");
-  const headers = { "Cache-Control": "private, no-store" };
-  if (!Number.isFinite(b2cDate(start)) || !Number.isFinite(b2cDate(end)) || start > end) {
-    return json({ error: "invalid_range" }, 400, headers);
-  }
-  const [meta, aliasList] = await Promise.all([fetchMetaAdInsights(env, start, end), loadMetaCampaignAliases(env)]);
-  if (!meta.ok) return json({ error: "meta_unavailable" }, 503, headers);
-  const aliases = new Map(aliasList.map((alias) => [normalizeRDName(alias.raw_name), alias.canonical_name]));
-  const byCampaign = new Map();
-  for (const row of meta.rows) {
-    const name = normalizeRDName(b2cCampaignName(row.campaign_name, aliases));
-    if (!name || !row.campaign_id) continue;
-    if (!byCampaign.has(name)) byCampaign.set(name, new Map());
-    const ids = byCampaign.get(name);
-    ids.set(row.campaign_id, (ids.get(row.campaign_id) || 0) + row.spend);
-  }
-  const spend = [...byCampaign].filter(([name, ids]) => ids.size === 1 || name === "03/09 + 04/09")
-    .map(([name, ids]) => [name, [...ids.values()].reduce((sum, amount) => sum + amount, 0)]);
-  return json({ spend }, 200, headers);
-}
-
-function countB2CDeal(facts, stages, aliases, groups) {
+function countB2CDeal(facts, createdAt, from, until, stages, aliases, groups) {
   if (!facts) return;
   const { utm, excluded, history } = facts;
+  const entered = createdAt >= from && createdAt < until;
+  const first = new Map(), inPeriod = new Map();
+  const stageIds = new Set(stages.map(({ id }) => id));
+  for (const [id, time] of history) {
+    if (!stageIds.has(id) || !Number.isFinite(time) || time >= until) continue;
+    first.set(id, Math.min(first.get(id) ?? Infinity, time));
+    if (time >= from) inPeriod.set(id, Math.max(inPeriod.get(id) ?? -Infinity, time));
+  }
+  if (!entered && !inPeriod.size) return;
   const name = b2cCampaignName(utm, aliases) || "Sem UTM";
   const key = normalizeRDName(name);
   const group = groups.get(key) || {
-    name, entered: 0, excluded: 0, reached: Array(stages.length).fill(0), advanced: Array(stages.length).fill(0),
+    name, entered: 0, moved: 0, excluded: 0,
+    reached: Array(stages.length).fill(0), fromPrevious: Array(stages.length).fill(0),
   };
   groups.set(key, group);
-  group.entered++;
   if (excluded) {
     group.excluded++;
     return;
   }
-  const first = new Map(), last = new Map();
-  for (const [id, time] of history) {
-    if (!Number.isFinite(time)) continue;
-    first.set(id, Math.min(first.get(id) ?? Infinity, time));
-    last.set(id, Math.max(last.get(id) ?? -Infinity, time));
-  }
+  if (entered) group.entered++;
+  if (inPeriod.size) group.moved++;
   stages.forEach(({ id }, index) => {
-    if (!first.has(id)) return;
+    if (!inPeriod.has(id)) return;
     group.reached[index]++;
-    if (index && last.get(id) > first.get(stages[index - 1].id)) group.advanced[index]++;
+    if (index && inPeriod.get(id) > first.get(stages[index - 1].id)) group.fromPrevious[index]++;
   });
 }
 
-async function handleB2CFunnel(request, env) {
-  const token = env.RD_CRM_API_TOKEN;
-  const headers = { "Cache-Control": "private, no-store" };
-  if (!token) return json({ error: "rd_not_configured" }, 503, headers);
-  const params = new URL(request.url).searchParams;
-  const start = params.get("start"), end = params.get("end"), cursor = params.get("cursor");
-  const from = b2cDate(start), to = b2cDate(end);
-  if (!Number.isFinite(from) || !Number.isFinite(to) || to < from || (cursor && cursor.length > 400)) {
-    return json({ error: "invalid_range" }, 400, headers);
+const B2C_SNAPSHOT_KEY = "analytics:b2c-daily:v1";
+const B2C_REPORT_DAYS = [7, 30];
+const B2C_SYNC_HEADERS = { "Cache-Control": "private, no-store" };
+
+async function handleB2CSnapshot(env) {
+  try {
+    const saved = await env.KV.get(B2C_SNAPSHOT_KEY, "json");
+    if (saved?.report) return json(saved.report, 200, B2C_SYNC_HEADERS);
+    return json({ error: "b2c_snapshot_pending" }, 503, B2C_SYNC_HEADERS);
+  } catch (_) {
+    return json({ error: "b2c_snapshot_unavailable" }, 503, B2C_SYNC_HEADERS);
   }
+}
+
+async function handleB2CSyncPage(request, env) {
+  if (!env.B2C_SYNC_TOKEN || !safeEqual(request.headers.get("Authorization") || "", "Bearer " + env.B2C_SYNC_TOKEN)) {
+    return unauthorized();
+  }
+  if (!env.RD_CRM_API_TOKEN || !env.KV) return json({ error: "b2c_sync_not_configured" }, 503, B2C_SYNC_HEADERS);
+  const params = new URL(request.url).searchParams;
+  const end = params.get("end"), cursor = params.get("cursor");
+  const today = new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 10);
+  const until = b2cDate(end) + 86400000;
+  if (!Number.isFinite(until) || end >= today || (cursor && cursor.length > 400)) {
+    return json({ error: "invalid_b2c_sync_window" }, 400, B2C_SYNC_HEADERS);
+  }
+
+  const from = until - 30 * 86400000;
   const query = new URLSearchParams({
-    deal_pipeline_id: B2C_PIPELINE, created_at_period: "true",
-    start_date: start + "T00:00:00-03:00", end_date: end + "T23:59:59.999-03:00",
-    limit: String(B2C_BATCH), order: "created_at", direction: "desc",
+    deal_pipeline_id: B2C_PIPELINE, limit: String(B2C_BATCH), order: "updated_at", direction: "desc",
   });
   if (cursor) query.set("next_page", cursor);
+
+  let rdRequests = 0;
   async function read(path) {
-    const result = await rdCrmRequest(path, token, { signal: AbortSignal.timeout(12000), redirect: "error" });
+    rdRequests++;
+    const result = await rdCrmRequest(path, env.RD_CRM_API_TOKEN, { signal: AbortSignal.timeout(12000), redirect: "error" });
     if (!result.ok || !result.body) {
       const error = new Error("rd_unavailable");
       error.status = result.status;
@@ -3183,65 +3184,66 @@ async function handleB2CFunnel(request, env) {
   }
 
   try {
-    const [list, stageList, aliasList] = await Promise.all([
+    const saved = await env.KV.get(B2C_SNAPSHOT_KEY, "json");
+    const [list, stageList] = await Promise.all([
       read("deals?" + query),
       read("deal_stages?deal_pipeline_id=" + B2C_PIPELINE + "&limit=100"),
-      loadMetaCampaignAliases(env),
     ]);
     const stages = rdListFromResponse(stageList, ["deal_stages", "stages"])
-      .sort((a, b) => a.order - b.order).map((stage) => ({ id: stage.id || stage._id, name: stage.name }));
-    if (!stages.length || !Array.isArray(list.deals) || list.deals.length > B2C_BATCH ||
+      .sort((a, b) => a.order - b.order).map(stage => ({ id: stage.id || stage._id, name: stage.name }));
+    const deals = list.deals;
+    if (!stages.length || !Array.isArray(deals) || deals.length > B2C_BATCH ||
         (list.has_more && (!list.next_page || String(list.next_page) === cursor))) throw new Error("rd_invalid_response");
-    const aliases = new Map(aliasList.map((alias) => [normalizeRDName(alias.raw_name), alias.canonical_name]));
-    const groups = new Map();
-    const scoped = list.deals.filter((deal) => {
-      const time = Date.parse(deal.created_at);
-      return time >= from && time < to + 86400000;
-    });
-    const known = new Map();
-    const writes = [];
-    if (env.DB && scoped.length) {
-      try {
-        const ids = scoped.map((deal) => deal.id || deal._id);
-        const sql = "SELECT deal_id, source_updated_at, facts FROM b2c_funnel_history WHERE deal_id IN (" + ids.map(() => "?").join(",") + ")";
-        const { results } = await env.DB.prepare(sql).bind(...ids).all();
-        for (const row of results) known.set(row.deal_id, row);
-      } catch (_) { /* consulta em tempo real se o cache estiver indisponível */ }
+
+    const updated = deals.map(deal => Date.parse(deal.updated_at));
+    if (updated.some((time, i) => !Number.isFinite(time) || (i > 0 && time > updated[i - 1]))) {
+      throw new Error("rd_invalid_update_order");
     }
-    let offset = 0, failure = null;
+    const scoped = deals.flatMap((deal, i) => {
+      const created = Date.parse(deal.created_at);
+      const id = deal.id || deal._id;
+      if (!id || !Number.isFinite(created)) throw new Error("rd_invalid_deal");
+      return updated[i] >= from && created < until ? [{ id, created, updated: updated[i] }] : [];
+    });
+    const aliases = new Map(LEGACY_META_CAMPAIGN_ALIASES.map(alias => [
+      normalizeRDName(alias.raw_name), alias.canonical_name,
+    ]));
+    const groups = new Map(B2C_REPORT_DAYS.map(days => [days, new Map()]));
+    const facts = [];
+    let offset = 0, failure;
     await Promise.all(Array.from({ length: Math.min(5, scoped.length) }, async () => {
-      while (offset < scoped.length && !failure) {
-        const item = scoped[offset++], id = item.id || item._id, updated = Date.parse(item.updated_at);
-        const saved = known.get(id);
+      while (!failure && offset < scoped.length) {
+        const item = scoped[offset++];
         try {
-          if (saved && saved.source_updated_at >= updated) {
-            countB2CDeal(JSON.parse(saved.facts), stages, aliases, groups);
-            continue;
+          const prior = saved?.facts?.[item.id];
+          let entry = prior;
+          if (!prior || prior[0] !== item.updated) {
+            const detail = await read("deals/" + encodeURIComponent(item.id));
+            const deal = detail.deal || detail;
+            if (!Array.isArray(deal.deal_stage_histories)) throw new Error("rd_history_unavailable");
+            const sourceUpdated = Date.parse(deal.updated_at);
+            if (!Number.isFinite(sourceUpdated) || sourceUpdated < item.updated) throw new Error("rd_stale_detail");
+            entry = [sourceUpdated, b2cDealFacts(deal)];
           }
-          const detail = await read("deals/" + encodeURIComponent(id));
-          const deal = detail.deal || detail;
-          if (!Array.isArray(deal.deal_stage_histories)) throw new Error("rd_history_unavailable");
-          const facts = b2cDealFacts(deal) || null;
-          const sourceUpdated = Date.parse(deal.updated_at);
-          if (Number.isFinite(sourceUpdated)) writes.push([id, sourceUpdated, JSON.stringify(facts)]);
-          countB2CDeal(facts, stages, aliases, groups);
-        } catch (error) { failure ||= error; }
+          facts.push([item.id, entry]);
+          for (const [days, campaignGroups] of groups) {
+            countB2CDeal(entry[1], item.created, until - days * 86400000, until, stages, aliases, campaignGroups);
+          }
+        } catch (error) {
+          failure ||= error;
+        }
       }
     }));
-    if (env.DB && writes.length) {
-      try {
-        const upsert = env.DB.prepare("INSERT INTO b2c_funnel_history(deal_id, source_updated_at, facts) VALUES (?,?,?) " +
-          "ON CONFLICT(deal_id) DO UPDATE SET source_updated_at=excluded.source_updated_at, facts=excluded.facts " +
-          "WHERE excluded.source_updated_at >= b2c_funnel_history.source_updated_at");
-        await env.DB.batch(writes.map((args) => upsert.bind(...args)));
-      } catch (_) { /* cache opcional */ }
-    }
     if (failure) throw failure;
-    return json({ stages, groups: [...groups.values()], processed: list.deals.length, total: Number(list.total) || 0,
-      cursor: list.has_more ? String(list.next_page) : null }, 200, headers);
+
+    const continuePaging = list.has_more && (updated.length === 0 || updated.at(-1) >= from);
+    return json({
+      stages, facts, rdRequests, cursor: continuePaging ? String(list.next_page) : null,
+      groups: Object.fromEntries([...groups].map(([days, rows]) => [days, [...rows.values()]])),
+    }, 200, B2C_SYNC_HEADERS);
   } catch (error) {
-    if (error.status === 429) return json({ error: "rd_rate_limit" }, 429, { ...headers, "Retry-After": "60" });
-    return json({ error: "rd_unavailable" }, 503, headers);
+    return json({ error: error.status === 429 ? "rd_rate_limit" : "rd_unavailable" },
+      error.status === 429 ? 429 : 502, B2C_SYNC_HEADERS);
   }
 }
 
@@ -3308,6 +3310,7 @@ const DASHBOARD_HTML = `<!doctype html>
   .tab.active{color:var(--blue);background:#fff;border-color:#fff;box-shadow:0 10px 24px rgba(0,0,0,.16)}
   .tab.active .ico{background:var(--orange-soft);color:var(--orange)}
   .wrap{padding:22px 26px;max-width:1240px;margin:0 auto}
+  .view-b2c #rangeSel,.view-b2c #customRange{display:none!important}
   .view-b2c #scope,.view-b2c #pageWrap,.view-b2c #srcWrap,.view-b2c #openPage,.view-b2c #saveFilter{display:none}
   .b2c-meter{height:4px;width:min(135px,100%);background:rgba(103,135,121,.18);border-radius:4px;margin-top:6px;overflow:hidden}
   .b2c-meter span{display:block;height:100%;background:#318469}
@@ -3607,19 +3610,20 @@ const DASHBOARD_HTML = `<!doctype html>
   <div class="scope" id="scope"></div>
 
   <section class="tab-section" id="tab-b2c" style="display:none">
-    <div class="dash-hero"><div><h1>Funil B2C</h1><p>Avanço dos negócios de garantia de imóvel captados no período selecionado.</p></div></div>
+    <div class="dash-hero"><div><h1>Funil B2C</h1><p>Movimentações dos negócios de garantia de imóvel nas etapas do CRM no período selecionado.</p></div></div>
+    <label>Período <select id="b2cRange"><option value="7">Últimos 7 dias completos</option><option value="30" selected>Últimos 30 dias completos</option></select></label>
     <p id="b2cStatus" role="status" aria-live="polite" class="hint"></p>
     <div id="b2cResult" hidden>
       <div class="kpis metric-strip" id="b2cKpis"></div>
       <div class="card">
         <div class="h2row"><h2>Etapas do CRM</h2><label>Campanha <select id="b2cCampaign"></select></label></div>
-        <p class="hint">A taxa sobre a base usa todos os negócios comerciais captados no período. A taxa da etapa anterior exige passagem registrada pelas duas etapas, nessa ordem. O CRM permite pular etapas. Os negócios mais recentes tiveram menos tempo para avançar.</p>
-        <div style="overflow-x:auto"><table><thead><tr><th>Etapa</th><th>Chegaram</th><th>% da base</th><th>% da etapa anterior</th></tr></thead><tbody id="b2cStages"></tbody></table></div>
+        <p class="hint">Cada negócio conta uma vez por etapa no período. A última coluna mostra, entre os que chegaram à etapa, quantos passaram antes pela coluna anterior, inclusive em meses anteriores.</p>
+        <div style="overflow-x:auto"><table><thead><tr><th>Etapa</th><th>Entraram na etapa</th><th>% dos movimentados</th><th>% com passagem anterior</th></tr></thead><tbody id="b2cStages"></tbody></table></div>
       </div>
       <div class="card" style="margin-top:16px">
         <div class="h2row"><h2>Avanço por campanha</h2><label>Etapa <select id="b2cCompare"></select></label></div>
-        <p class="hint">O custo por avanço usa o investimento da Meta no período, quando a UTM do CRM corresponde ao nome ou ao alias da campanha.</p>
-        <div style="overflow-x:auto"><table><thead><tr><th>Campanha</th><th>Base comercial</th><th>Chegaram</th><th>% da base</th><th>Investimento Meta</th><th>Custo por avanço</th></tr></thead><tbody id="b2cCampaignRows"></tbody></table></div>
+        <p class="hint">Os avanços incluem negócios captados antes do período selecionado.</p>
+        <div style="overflow-x:auto"><table><thead><tr><th>Campanha</th><th>Negócios movimentados</th><th>Entraram na etapa</th><th>% dos movimentados</th><th>% com passagem anterior</th></tr></thead><tbody id="b2cCampaignRows"></tbody></table></div>
       </div>
     </div>
   </section>
@@ -3988,112 +3992,92 @@ function currentRange(){
   return {start:daysAgo(parseInt(v)-1),end:new Date().toISOString().slice(0,10),rotulo:"últimos "+v+" dias"};
 }
 
-var b2cLoad=null, b2cData=null, b2cDateKey="";
-function b2cRange(){
-  var days=Number(document.getElementById("rangeSel").value);
-  if(!days)return currentRange();
-  var end=new Intl.DateTimeFormat("en-CA",{timeZone:"America/Sao_Paulo",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());
-  return {start:new Date(Date.parse(end+"T00:00:00Z")-(days-1)*86400000).toISOString().slice(0,10),end:end};
-}
-function b2cMoney(value){return Number.isFinite(value)?value.toLocaleString("pt-BR",{style:"currency",currency:"BRL"}):"—";}
+var b2cLoad=null, b2cSnapshot=null, b2cData=null;
 function b2cPercent(n,d){return d?(100*n/d).toLocaleString("pt-BR",{minimumFractionDigits:1,maximumFractionDigits:1})+"%":"—";}
 function b2cSum(groups,length){
   return groups.reduce(function(acc,row){
     acc.entered+=row.entered;
-    acc.excluded+=row.excluded;
-    row.reached.forEach(function(n,i){acc.reached[i]+=n;acc.advanced[i]+=row.advanced[i];});
+    acc.moved+=row.moved;
+    row.reached.forEach(function(n,i){acc.reached[i]+=n;acc.fromPrevious[i]+=row.fromPrevious[i];});
     return acc;
-  },{entered:0,excluded:0,reached:Array(length).fill(0),advanced:Array(length).fill(0)});
+  },{entered:0,moved:0,reached:Array(length).fill(0),fromPrevious:Array(length).fill(0)});
+}
+function b2cStageIndex(stages,label){
+  return stages.findIndex(function(stage){
+    return stage.name.normalize("NFD").replace(/[̀-ͯ]/g,"").toLowerCase().trim().startsWith(label);
+  });
 }
 async function loadB2CFunnel(force){
-  var period=b2cRange(), key=period.start+"/"+period.end;
-  if(!force&&key===b2cDateKey&&(b2cData||b2cLoad))return;
-  if(b2cLoad)b2cLoad.abort();
-  var controller=new AbortController();
-  b2cLoad=controller;b2cData=null;b2cDateKey=key;
-  var status=document.getElementById("b2cStatus"), result=document.getElementById("b2cResult");
-  var groups=new Map(), cursor="", seen=new Set(), stages=null, processed=0, total=0;
-  var media=fetch("/analytics/api/b2c-media?"+new URLSearchParams(period),{signal:controller.signal})
-    .then(function(res){return res.ok?res.json():null;}).catch(function(){return null;});
-  result.hidden=true;
-  try{
-    do{
-      status.textContent=processed?"Histórico consultado de "+pretty(processed)+(total?" de "+pretty(total):"")+" negócios…":"Consultando o CRM…";
-      var q=new URLSearchParams({start:period.start,end:period.end});
-      if(cursor)q.set("cursor",cursor);
-      var response;
-      for(var attempt=0;attempt<4;attempt++){
-        response=await fetch("/analytics/api/b2c-funnel?"+q,{signal:controller.signal});
-        if((response.status!==429&&response.status!==503)||attempt===3)break;
-        var delay=response.status===429?60000:2500;
-        if(response.status===429)status.textContent="Aguardando o limite de consultas do RD Station… "+pretty(processed)+" negócios consultados.";
-        await new Promise(function(resolve){
-          function stop(){clearTimeout(timer);resolve();}
-          var timer=setTimeout(function(){controller.signal.removeEventListener("abort",stop);resolve();},delay);
-          controller.signal.addEventListener("abort",stop,{once:true});
-        });
-      }
-      var data=await response.json();
-      if(!response.ok)throw Error(data.error||"rd_unavailable");
-      if(stages&&stages.map(function(s){return s.id;}).join()!==data.stages.map(function(s){return s.id;}).join())throw Error("rd_unavailable");
-      stages=data.stages;
-      data.groups.forEach(function(row){
-        var label=row.name.toLocaleLowerCase("pt-BR"), previous=groups.get(label);
-        groups.set(label,previous?Object.assign(b2cSum([previous,row],stages.length),{name:previous.name}):row);
-      });
-      processed+=data.processed;total=data.total||total;cursor=data.cursor;
-      if(seen.has(cursor))throw Error("rd_unavailable");
-      if(cursor)seen.add(cursor);
-    }while(cursor);
-    if(controller.signal.aborted)return;
-    b2cData={stages:stages,groups:Array.from(groups.values()).sort(function(a,b){return b.entered-a.entered||a.name.localeCompare(b.name,"pt-BR");})};
-    var campaign=document.getElementById("b2cCampaign"), compare=document.getElementById("b2cCompare");
-    var previousCampaign=b2cData.groups.findIndex(function(row){return row.name===campaign.dataset.selected;});
-    var previousStage=compare.value;
-    campaign.innerHTML='<option value="">Todas as campanhas</option>'+b2cData.groups.map(function(row,i){return '<option value="'+i+'">'+esc(row.name)+'</option>';}).join("");
-    campaign.value=previousCampaign>=0?String(previousCampaign):"";
-    compare.innerHTML=stages.map(function(s,i){return '<option value="'+i+'">'+esc(s.name)+'</option>';}).join("");
-    compare.value=previousStage!==""&&stages[Number(previousStage)]?previousStage:String(Math.max(0,stages.findIndex(function(s){return /protocolado/i.test(s.name);})));
-    status.textContent="Entradas de "+period.start.split("-").reverse().join("/")+" a "+period.end.split("-").reverse().join("/")+" · Horário de Brasília";
-    result.hidden=false;
-    renderB2CFunnel();
-    var current=b2cData;
-    media.then(function(network){
-      if(b2cData!==current||!network)return;
-      current.spend=new Map(network.spend);
-      renderB2CFunnel();
-    });
-  }catch(error){
-    if(controller.signal.aborted)return;
-    status.textContent=error.message==="rd_rate_limit"?"O RD Station limitou a consulta. Tente atualizar em instantes.":
-      "Não foi possível carregar o histórico completo. Clique em Atualizar para tentar novamente.";
-  }finally{
-    if(b2cLoad===controller)b2cLoad=null;
-  }
+  if(b2cLoad)return;
+  if(b2cSnapshot&&!force){showB2CWindow();return;}
+  var status=document.getElementById("b2cStatus");
+  status.textContent="Carregando resumo do CRM…";
+  b2cLoad=fetch("${API}/b2c-funnel",{cache:"no-store"}).then(async function(response){
+    var data=await response.json();
+    if(!response.ok)throw Error(data.error);
+    b2cSnapshot=data;
+    showB2CWindow();
+  }).catch(function(error){
+    var message=error.message==="b2c_snapshot_pending"
+      ?"O primeiro resumo do CRM ainda está sendo preparado."
+      :"Não foi possível carregar o resumo do CRM. Tente novamente.";
+    if(b2cSnapshot){
+      showB2CWindow();
+      status.textContent+=" · "+message;
+    }else{
+      status.textContent=message;
+    }
+  }).finally(function(){b2cLoad=null;});
+}
+function showB2CWindow(){
+  if(!b2cSnapshot)return;
+  var days=document.getElementById("b2cRange").value;
+  var period=b2cSnapshot.windows[days], stages=b2cSnapshot.stages;
+  b2cData={stages:stages,groups:period.groups};
+  var campaign=document.getElementById("b2cCampaign"), compare=document.getElementById("b2cCompare");
+  var previousCampaign=period.groups.findIndex(function(row){return row.name===campaign.dataset.selected;});
+  var previousStage=stages.findIndex(function(stage){return stage.id===compare.dataset.selected;});
+  campaign.innerHTML='<option value="">Todas as campanhas</option>'+period.groups.map(function(row,i){
+    return '<option value="'+i+'">'+esc(row.name)+'</option>';
+  }).join("");
+  campaign.value=previousCampaign>=0?String(previousCampaign):"";
+  compare.innerHTML=stages.map(function(stage,i){
+    return '<option value="'+i+'">'+esc(stage.name)+'</option>';
+  }).join("");
+  compare.value=String(previousStage>=0?previousStage:Math.max(0,b2cStageIndex(stages,"analise inicial")));
+  var date=function(value){return value.split("-").reverse().join("/");};
+  var refreshed=new Date(b2cSnapshot.generatedAt).toLocaleString("pt-BR",{timeZone:"America/Sao_Paulo"});
+  document.getElementById("b2cStatus").textContent=date(period.start)+" a "+date(period.end)+
+    " · Atualizado em "+refreshed+" (Brasília)";
+  document.getElementById("b2cResult").hidden=false;
+  renderB2CFunnel();
 }
 function renderB2CFunnel(){
   if(!b2cData)return;
   var select=document.getElementById("b2cCampaign"), stages=b2cData.stages, groups=b2cData.groups;
   var selected=select.value===""?null:groups[Number(select.value)];
   select.dataset.selected=selected?selected.name:"";
-  var data=selected||b2cSum(groups,stages.length), base=data.entered-data.excluded;
-  document.getElementById("b2cKpis").innerHTML=[["Negócios que entraram",data.entered],["Base comercial",base],["Testes ou duplicados",data.excluded]].map(function(item){
-    return '<div class="kpi"><div class="label">'+item[0]+'</div><div class="val">'+pretty(item[1])+'</div></div>';
+  var data=selected||b2cSum(groups,stages.length), base=data.moved;
+  var stageCount=function(label){return data.reached[b2cStageIndex(stages,label)];};
+  document.getElementById("b2cKpis").innerHTML=[["Negócios novos",data.entered],
+    ["Reuniões agendadas",stageCount("reuniao agendada")],["Análise inicial",stageCount("analise inicial")],
+    ["Crédito liberado",stageCount("credito liberado")]].map(function(item){
+    return '<div class="kpi"><div class="label">'+item[0]+'</div><div class="val">'+(item[1]==null?"—":pretty(item[1]))+'</div></div>';
   }).join("");
   document.getElementById("b2cStages").innerHTML=stages.map(function(stage,i){
-    var reached=data.reached[i],n=data.advanced[i],prev=i?data.reached[i-1]:0;
-    return '<tr><td>'+esc(stage.name)+'<div class="b2c-meter" aria-hidden="true"><span style="width:'+(base?100*reached/base:0)+'%"></span></div></td><td>'+pretty(reached)+'</td><td>'+b2cPercent(reached,base)+'</td><td>'+(prev?b2cPercent(n,prev)+' <small>('+pretty(n)+'/'+pretty(prev)+')</small>':"—")+'</td></tr>';
+    var reached=data.reached[i],previous=data.fromPrevious[i];
+    return '<tr><td>'+esc(stage.name)+'<div class="b2c-meter" aria-hidden="true"><span style="width:'+(base?100*reached/base:0)+'%"></span></div></td><td>'+pretty(reached)+'</td><td>'+b2cPercent(reached,base)+'</td><td>'+(i&&reached?b2cPercent(previous,reached)+' <small>('+pretty(previous)+'/'+pretty(reached)+')</small>':"—")+'</td></tr>';
   }).join("");
-  var stage=Number(document.getElementById("b2cCompare").value);
+  var compare=document.getElementById("b2cCompare"), stage=Number(compare.value);
+  compare.dataset.selected=stages[stage].id;
   document.getElementById("b2cCampaignRows").innerHTML=groups.slice().sort(function(a,b){
-    return b.reached[stage]-a.reached[stage]||b.entered-a.entered;
+    return b.reached[stage]-a.reached[stage]||b.moved-a.moved;
   }).map(function(row){
-    var n=row.entered-row.excluded;
-    var key=row.name.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();
-    var spend=b2cData.spend?.get(key), reached=row.reached[stage];
+    var n=row.moved;
+    var reached=row.reached[stage], previous=row.fromPrevious[stage];
     return '<tr><td>'+esc(row.name)+'</td><td>'+pretty(n)+'</td><td>'+pretty(reached)+'</td><td>'+b2cPercent(reached,n)+
-      '</td><td>'+b2cMoney(spend)+'</td><td>'+b2cMoney(reached&&Number.isFinite(spend)?spend/reached:undefined)+'</td></tr>';
-  }).join("")||'<tr><td colspan="6">Nenhum negócio B2C no período.</td></tr>';
+      '</td><td>'+(stage?b2cPercent(previous,reached):"—")+'</td></tr>';
+  }).join("")||'<tr><td colspan="5">Nenhum negócio B2C no período.</td></tr>';
 }
 
 function loadAll(){
@@ -5684,6 +5668,7 @@ var KIND_OPTS=[
 mselInit("kind",{rotulo:"Classificação",inicial:[],vazio:"todas",fixo:true,onApply:function(){renderLeads();}});
 mselSetOptions("kind",KIND_OPTS);
 
+document.getElementById("b2cRange").addEventListener("change",showB2CWindow);
 document.getElementById("b2cCampaign").addEventListener("change",renderB2CFunnel);
 document.getElementById("b2cCompare").addEventListener("change",renderB2CFunnel);
 document.getElementById("refresh").addEventListener("click",function(){if(activeTab==="b2c")loadB2CFunnel(true);else loadAll();});
