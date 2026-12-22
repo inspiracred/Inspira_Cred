@@ -482,7 +482,7 @@
           var body = { type: "lead", url: location.href, page_name: window.IC_PAGE || payload.source || "other" };
           for (var k in payload) if (Object.prototype.hasOwnProperty.call(payload, k)) body[k] = payload[k];
           try { body.session_id = localStorage.getItem("ic_sid"); } catch (e) {}
-          body.event_id = "e_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 12);
+          if (!body.event_id) body.event_id = "e_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 12);
           try {
             var q = new URLSearchParams(location.search);
             ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "meta_campaign_id", "meta_adset_id", "meta_ad_id"].forEach(function (u) { if (body[u] == null && q.get(u)) body[u] = q.get(u); });
@@ -509,6 +509,7 @@
         var stepContexts = form ? form.querySelectorAll("[data-form-step-context]") : [];
         var currentStep = 1;
         var isSubmitting = false;
+        var submissionId = "";
 
         var MIN_CREDIT = 200000;
         var MIN_PROPERTY = 400000;
@@ -809,8 +810,16 @@
             // Todo contato válido segue completo ao D1/RD. A função do servidor decide
             // se a Meta recebe nenhum evento, Lead ou MQL.
             var accepted = false;
+            var retryingSubmission = Boolean(submissionId);
+            if (!submissionId) {
+              submissionId = window.crypto && typeof window.crypto.randomUUID === "function"
+                ? window.crypto.randomUUID()
+                : "e_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 12);
+            }
             try {
               accepted = await enviarLead({
+                  event_id: submissionId,
+                  submission_retry: retryingSubmission,
                   source: "landing_page",
                   form_type: "home_equity_simulator",
                   lead_kind: kind,
